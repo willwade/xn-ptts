@@ -90,6 +90,11 @@ resample = ["dep:rubato"]
 name = "say"
 required-features = ["hf"]
 
+# Attention-tap research harness (word timings)
+[[example]]
+name = "tap"
+required-features = ["hf"]
+
 [[bin]]
 name = "ptts"
 path = "src/bin/ptts/main.rs"

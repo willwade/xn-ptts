@@ -9,6 +9,59 @@ use crate::rope::RotaryEmbedding;
 use xn::nn::{LayerNorm, Linear, var_builder::Path};
 use xn::{Backend, BackendQ, Result, Tensor, TensorView, Unquantized, WithDTypeF};
 
+// ── Attention tap (word-timing research, gradium-ai/xn-ptts#?) ──────
+// Env-gated: PTTS_TAP_LAYER=<n> records the decode-step attention row
+// (after softmax) of that transformer layer into TAP_ROWS. Off by
+// default; costs nothing unless enabled (one matmul per decode step on
+// the tapped layer only).
+static TAP_LAYER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+fn tap_layer() -> Option<usize> {
+    *TAP_LAYER.get_or_init(|| {
+        std::env::var("PTTS_TAP_LAYER")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+    })
+}
+
+/// Recorded attention rows of the tapped layer, one per decode step,
+/// flattened [heads * kv_len]. Cleared by `TAP_ROWS.lock().unwrap().clear()`.
+pub static TAP_ROWS: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    static CUR_LAYER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Record the attention row (post-softmax) of the tapped layer:
+/// queries `[b, t, h, d]`, cached keys `[b, kv, h, d]`, optional mask
+/// broadcastable to `[b, h, t, kv]`.
+fn record_tap<Q: BackendQ>(
+    q: &Tensor<Q::T, Q::B>,
+    keys: &TensorView<Q::T, Q::B>,
+    mask: Option<&Tensor<Q::T, Q::B>>,
+    inv_sqrt_d: f32,
+) -> Result<()> {
+    if tap_layer() != Some(CUR_LAYER.with(std::cell::Cell::get)) {
+        return Ok(());
+    }
+    let qt = q.transpose(1, 2)?; // [b, h, t, d]
+    let kt = keys.transpose(1, 2)?; // [b, h, kv, d]
+    let attn = qt.matmul_t(&kt)?.scale(Q::T::from_f32(inv_sqrt_d))?;
+    let attn = match mask {
+        Some(m) => attn.broadcast_add(m)?,
+        None => attn,
+    };
+    let attn = attn.softmax()?;
+    let row: Vec<f32> = attn
+        .flatten_all()?
+        .to_vec1()?
+        .into_iter()
+        .map(WithDTypeF::to_f32)
+        .collect();
+    TAP_ROWS.lock().map(|mut r| r.push(row)).ok();
+    Ok(())
+}
+
 /// State for StreamingMultiheadAttention.
 #[derive(Debug, Clone)]
 pub struct StreamingMHAState<T: WithDTypeF, B: Backend> {
@@ -221,13 +274,17 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
             let keys = state.k_cache.narrow(1, 0..kv)?;
             let values = state.v_cache.narrow(1, 0..kv)?;
             let x = q.sdpa_decode(&keys, &values, Some(&step.mask), inv_sqrt_d)?;
+            // Recompute the row (the sdpa op keeps it internal).
+            record_tap::<Q>(&q, &keys, Some(&step.mask), inv_sqrt_d)?;
             return self.out_proj.forward(&x);
         }
 
         let (k, v) = state.complete_kv(&k, &v)?;
 
         let x = if t == 1 {
-            q.sdpa_decode(&k, &v, mask, inv_sqrt_d)?
+            let x = q.sdpa_decode(&k, &v, mask, inv_sqrt_d)?;
+            record_tap::<Q>(&q, &k, mask, inv_sqrt_d)?;
+            x
         } else {
             // Transpose to [b, h, t, d] for attention
             let q = q.transpose(1, 2)?;
@@ -801,7 +858,10 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
             .unwrap_or(0);
         let rope =
             RotaryEmbedding::new(self.head_dim, offset, seq_len, self.max_period, x.device())?;
-        for (layer, layer_state) in self.layers.iter().zip(state.layer_states.iter_mut()) {
+        for (i, (layer, layer_state)) in
+            self.layers.iter().zip(state.layer_states.iter_mut()).enumerate()
+        {
+            CUR_LAYER.with(|c| c.set(i));
             x = layer.forward(&x, &rope, layer_state, mask.as_ref(), None)?;
         }
         Ok(x)
@@ -831,7 +891,10 @@ impl<Q: BackendQ> StreamingTransformer<Q> {
             xn::bail!("a ring cache steps on the host, not through a device step")
         }
         let mut x = x.clone();
-        for (layer, layer_state) in self.layers.iter().zip(state.layer_states.iter_mut()) {
+        for (i, (layer, layer_state)) in
+            self.layers.iter().zip(state.layer_states.iter_mut()).enumerate()
+        {
+            CUR_LAYER.with(|c| c.set(i));
             x = layer.forward(&x, &step.rope, layer_state, None, Some(step))?;
         }
         Ok(x)
